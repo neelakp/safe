@@ -7808,6 +7808,34 @@ mod tests {
             "a command to hardware must need the same token as telemetry"
         );
     }
+
+    /// The public live page has no token. With demo mutations on it may queue a
+    /// find-me ping, but it still cannot inject telemetry.
+    #[tokio::test]
+    async fn a_demo_deployment_queues_a_ping_without_the_bridge_token() {
+        let state = test_state(true, Some("bridge-secret"), None);
+        let app = Router::new().nest("/api", api_router(state.clone()));
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/telemetry",
+            HeaderMap::new(),
+            json!({ "node_id": "SH-01", "risk_level": "NORMAL" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/heap/ping",
+            HeaderMap::new(),
+            json!({ "nodeId": "SH-01" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
 }
 
 async fn close_batch(
@@ -8051,7 +8079,10 @@ async fn live_ping(
     headers: HeaderMap,
     Json(body): Json<LivePingRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    if !state.ingest_authorized(&headers) {
+    // The live page is a public demo surface: it has no ingest token in the
+    // browser. Allow a find-me ping when demo mutations are explicitly enabled,
+    // and keep the token requirement everywhere else.
+    if !(state.demo_mutations_enabled || state.ingest_authorized(&headers)) {
         return Err(error(
             StatusCode::UNAUTHORIZED,
             "invalid sensor gateway token",
