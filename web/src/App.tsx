@@ -8,6 +8,7 @@ import {
   listBatches,
   pingLiveNode,
   pingNode,
+  recalibrateLiveSpheres,
   rakeNode,
   runDemo,
   type BatchResponse,
@@ -59,6 +60,8 @@ export default function App() {
   // bridge posts one, which is what switches the yard from plan to live.
   const [live, setLive] = useState<LiveYard | null>(null);
   const [livePingBusy, setLivePingBusy] = useState(false);
+  const [liveRecalBusy, setLiveRecalBusy] = useState(false);
+  const [recalNotice, setRecalNotice] = useState("");
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [batchId, setBatchId] = useState("");
   const knownBatchIds = useRef<Set<string>>(new Set());
@@ -316,6 +319,21 @@ export default function App() {
     }
   }
 
+  /** One click queues one RECAL; the bridge forwards it once by sequence. */
+  async function handleLiveRecalibrate() {
+    setLiveRecalBusy(true);
+    try {
+      await recalibrateLiveSpheres("ALL");
+      setRecalNotice("Recalibrating dry baselines — keep hands clear...");
+      window.setTimeout(() => setRecalNotice(""), 3000);
+      setLive(await fetchLiveYard());
+    } catch {
+      setError("The recalibration command could not reach the API");
+    } finally {
+      setLiveRecalBusy(false);
+    }
+  }
+
   async function handlePing(id: string) {
     try {
       const result = await pingNode(id);
@@ -552,6 +570,9 @@ export default function App() {
                 live={live}
                 onLivePing={handleLivePing}
                 livePingBusy={livePingBusy}
+                onLiveRecalibrate={handleLiveRecalibrate}
+                liveRecalBusy={liveRecalBusy}
+                recalNotice={recalNotice}
                 demoEnabled={demoEnabled}
                 mode={mode}
                 risk={data.risk}

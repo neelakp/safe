@@ -10,10 +10,15 @@ The hub firmware prints two kinds of JSON line:
   the solver only re-solves the spheres whose links moved, and a captured dry
   baseline as `baseline`, so residual loss becomes a wet-pocket map.
 
-    python tools/hub-bridge.py --port COM5 --base-url http://127.0.0.1:8080
+    python tools/hub-bridge.py --base-url http://127.0.0.1:8080
 
-It polls /api/heap/state once a second and writes the dashboard totem colour
-(G/Y/R) and any queued find-me ping (PING:SH-01) back to the hub.
+The port is optional: with no --port the bridge picks the first USB serial
+device it finds (CH340/CP210x first on Windows) and keeps retrying until the hub
+is plugged in. On boot it writes AUTO, then polls /api/heap/state once a second
+and writes the dashboard totem colour (G/Y/R), any queued find-me ping
+(PING:SH-01, then STOP when it expires) and any queued one-shot recalibration
+(RECAL:ALL) back to the hub. A recalibration is written once per `recalSeq`,
+not on every poll, so the spheres do not calibrate in a loop.
 
 Dry baseline, for the RF residual map:
 
@@ -25,11 +30,13 @@ Dry baseline, for the RF residual map:
 
 Only pyserial is required:  pip install pyserial
 Set SAFEHEAP_TOKEN (or --token) when the API was started with an ingest token.
+Set SAFEHEAP_GATEWAY_TOKEN and SAFEHEAP_HUB_ID to also send hub heartbeats.
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import sys
@@ -45,34 +52,125 @@ except ImportError:  # pragma: no cover - the message is the point
 
 TOTEM_TO_COMMAND = {"GREEN": "G", "ORANGE": "Y", "YELLOW": "Y", "RED": "R"}
 
+# Ports to probe on macOS/Linux, in the order the contract lists them.
+PORT_PATTERNS = (
+    "/dev/cu.usbserial*",
+    "/dev/cu.SLAB_USBtoUART*",
+    "/dev/cu.wchusbserial*",
+    "/dev/cu.usbmodem*",
+    "/dev/ttyUSB*",
+    "/dev/ttyACM*",
+)
 
-def request_json(url: str, token: str | None, method: str = "GET", payload: dict | None = None):
+# Windows: prefer a known USB-serial bridge chip over an unrelated COM port.
+WINDOWS_PORT_HINTS = (
+    "ch340", "ch341", "cp210", "silicon labs", "wch", "ftdi",
+    "usb-serial", "usb serial", "usb",
+)
+
+HEARTBEAT_FIRMWARE = "custom-hub-1"
+HTTP_TIMEOUT_SECS = 10
+
+# The server's LivePacket uses deny_unknown_fields, so a hub that prints an
+# extra key (peer_rssi, sensor, zone, ...) is rejected with 400. Keep only the
+# fields the live contract actually accepts; this also lets an older sketch work.
+LIVE_FIELDS = {
+    "node_id", "nodeId", "seq",
+    "temp_c", "tempC", "rh_pct", "rhPct",
+    "moisture_wb", "moistureWb",
+    "rssi_drop_db", "rssiDropDb",
+    "hub_rssi", "hubRssi",
+    "active_pads", "activePads",
+    "risk_level", "riskLevel",
+    "battery_v", "batteryV",
+    "captured_at_ms", "capturedAtMs",
+}
+
+
+def request_json(
+    url: str,
+    token: str | None,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=data, method=method)
     if payload is not None:
         request.add_header("content-type", "application/json")
     if token:
         request.add_header("x-safeheap-token", token)
+    for name, value in (headers or {}).items():
+        request.add_header(name, value)
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECS) as response:
             body = response.read().decode("utf-8", "replace")
             return response.status, json.loads(body) if body else {}
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", "replace")
         return error.code, {"error": body}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
         return None, {"error": str(error)}
 
 
-def open_serial(port: str, baud: int):
-    while True:
+def detect_port() -> str | None:
+    """First USB serial device, or None. Never raises."""
+    if sys.platform.startswith("win"):
         try:
-            link = serial.Serial(port, baud, timeout=0.2)
-            print(f"[OK] {port} open at {baud} baud")
-            return link
-        except serial.SerialException as error:
-            print(f"[WAIT] {port}: {error}")
+            from serial.tools import list_ports  # type: ignore
+        except ImportError:
+            return None
+        ports = list(list_ports.comports())
+        if not ports:
+            return None
+        for port in ports:
+            text = " ".join(
+                str(value or "")
+                for value in (
+                    port.description,
+                    getattr(port, "manufacturer", None),
+                    getattr(port, "product", None),
+                    port.hwid,
+                )
+            ).lower()
+            if any(hint in text for hint in WINDOWS_PORT_HINTS):
+                return port.device
+        return ports[0].device
+    for pattern in PORT_PATTERNS:
+        matches = sorted(glob.glob(pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
+def open_serial(port: str | None, baud: int):
+    """Open the hub, retrying every 2 s until it is plugged in."""
+    while True:
+        candidate = port or detect_port()
+        if not candidate:
+            print(
+                "[WAIT] no USB serial port found; plug the hub in "
+                "(or pass --port), retrying every 2 s"
+            )
             time.sleep(2)
+            continue
+        try:
+            link = serial.Serial(candidate, baud, timeout=0.2)
+            print(f"[OK] {candidate} open at {baud} baud")
+            return link
+        except (serial.SerialException, OSError) as error:
+            print(f"[WAIT] {candidate}: {error}")
+            time.sleep(2)
+
+
+def write_line(link, text: str) -> bool:
+    try:
+        link.write(text.encode())
+        link.flush()
+        return True
+    except (serial.SerialException, OSError) as error:
+        print(f"[WAIT] serial write failed: {error}")
+        return False
 
 
 def mesh_positions(state: dict) -> dict[str, list[float]]:
@@ -157,7 +255,12 @@ def mesh_summary(solution: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="SafeHeap hub serial bridge")
-    parser.add_argument("--port", required=True, help="COM5 on Windows, /dev/cu.usbserial-... on macOS")
+    parser.add_argument(
+        "--port",
+        default="",
+        help="COM5 on Windows, /dev/cu.usbserial-... on macOS; "
+        "omit to auto-detect the first USB serial device",
+    )
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument(
         "--base-url",
@@ -165,6 +268,16 @@ def main() -> None:
         help="API origin; use the deployed URL for a hosted demo",
     )
     parser.add_argument("--token", default=os.environ.get("SAFEHEAP_TOKEN", ""))
+    parser.add_argument(
+        "--gateway-token", default=os.environ.get("SAFEHEAP_GATEWAY_TOKEN", "")
+    )
+    parser.add_argument("--hub-id", default=os.environ.get("SAFEHEAP_HUB_ID", ""))
+    parser.add_argument(
+        "--heartbeat-secs",
+        type=float,
+        default=60.0,
+        help="hub heartbeat interval; needs --gateway-token and --hub-id",
+    )
     parser.add_argument(
         "--mesh-batch",
         type=int,
@@ -176,6 +289,13 @@ def main() -> None:
         type=float,
         default=5.0,
         help="seconds a partial mesh batch waits for more rounds",
+    )
+    parser.add_argument(
+        "--mesh-interval",
+        type=float,
+        default=5.0,
+        help="seconds between bridge-triggered mesh rounds; 0 uses only the "
+        "hub's 15 s automatic rounds",
     )
     parser.add_argument(
         "--baseline",
@@ -199,16 +319,29 @@ def main() -> None:
 
     base = args.base_url.rstrip("/")
     token = args.token.strip() or None
-    link = open_serial(args.port, args.baud)
+    gateway_token = args.gateway_token.strip() or None
+    hub_id = args.hub_id.strip() or None
+    heartbeat_secs = max(5.0, args.heartbeat_secs) if args.heartbeat_secs else 60.0
+
+    link = open_serial(args.port.strip() or None, args.baud)
+    write_line(link, "AUTO\n")
+    print("[RX] startup -> hub 'AUTO'")
     baseline = load_baseline(args.baseline)
     previous: dict[str, list[float]] = {}
     mesh_queue: list[dict] = []
     mesh_since = 0.0
     last_color = None
-    last_ping_ms = None
+    last_ping: tuple[str, int] | None = None
+    # Kept across a reconnect on purpose: a recalibration must be written at
+    # most once, never replayed because the cable was unplugged.
+    last_recal_seq: int | None = None
     last_poll = 0.0
+    last_mesh_request = time.time()
+    last_heartbeat = 0.0
     forwarded = 0
-    print(f"[OK] bridging {args.port} -> {base}")
+    print(f"[OK] bridging {link.port if hasattr(link, 'port') else args.port} -> {base}")
+    if not token:
+        print("[WARN] no --token/SAFEHEAP_TOKEN; a token-protected API will answer 401")
 
     def flush_mesh() -> None:
         nonlocal mesh_queue, mesh_since, baseline
@@ -238,16 +371,59 @@ def main() -> None:
                     f"({len(captured)} spheres); later rounds map wet pockets against it"
                 )
 
+    def send_heartbeat(now: float) -> None:
+        nonlocal last_heartbeat
+        last_heartbeat = now
+        status, body = request_json(
+            f"{base}/api/gateway/heartbeat",
+            None,
+            "POST",
+            {
+                "hubId": hub_id,
+                "firmwareVersion": HEARTBEAT_FIRMWARE,
+                "queueDepth": 0,
+            },
+            {"x-safeheap-gateway-token": gateway_token},
+        )
+        if status is None:
+            print(f"[HB] hub {hub_id} -> error: {body.get('error')}")
+        elif status >= 400:
+            print(f"[HB] hub {hub_id} -> {status} {body.get('error', '')}".rstrip())
+        else:
+            print(f"[HB] hub {hub_id} -> {status}")
+
+    if gateway_token and hub_id:
+        send_heartbeat(time.time())
+    elif gateway_token or hub_id:
+        print("[WARN] heartbeat needs both --gateway-token and --hub-id; not sending")
+
     try:
         while True:
-            line = link.readline().decode("utf-8", errors="ignore").strip()
+            try:
+                line = link.readline().decode("utf-8", errors="ignore").strip()
+            except (serial.SerialException, OSError) as error:
+                print(f"[WAIT] serial link lost: {error}; reconnecting")
+                try:
+                    link.close()
+                except Exception:  # noqa: BLE001 - closing a dead handle
+                    pass
+                if args.once:
+                    break
+                link = open_serial(args.port.strip() or None, args.baud)
+                write_line(link, "AUTO\n")
+                last_color = None
+                last_ping = None
+                continue
+
             if line.startswith("{"):
                 try:
                     payload = json.loads(line)
                 except json.JSONDecodeError:
                     print(f"[SKIP] not JSON: {line[:80]}")
                     payload = None
-                if payload is not None and "neighbors" in payload:
+                if payload is not None and not isinstance(payload, dict):
+                    print(f"[SKIP] not JSON: {line[:80]}")
+                elif payload is not None and "neighbors" in payload:
                     mesh_queue.append(payload)
                     mesh_since = mesh_since or time.time()
                     print(
@@ -255,12 +431,13 @@ def main() -> None:
                         f"({len(mesh_queue)}/{args.mesh_batch})"
                     )
                 elif payload is not None:
+                    packet = {k: v for k, v in payload.items() if k in LIVE_FIELDS}
                     status, body = request_json(
-                        f"{base}/api/heap/telemetry", token, "POST", payload
+                        f"{base}/api/heap/telemetry", token, "POST", packet
                     )
                     forwarded += 1
-                    node = payload.get("node_id") or payload.get("nodeId") or "?"
-                    moisture = payload.get("moisture_wb", payload.get("moistureWb", "?"))
+                    node = packet.get("node_id") or packet.get("nodeId") or "?"
+                    moisture = packet.get("moisture_wb", packet.get("moistureWb", "?"))
                     if status is None:
                         print(f"[ERR] {node} -> {body.get('error')}")
                     elif status >= 400:
@@ -275,12 +452,30 @@ def main() -> None:
             ):
                 flush_mesh()
 
+            # The hub only solves positions every 15 s on its own. The live
+            # panel polls every 2 s, so trigger a round more often. Wait until
+            # two spheres are placed so a partial round cannot replace a good
+            # triangle with a radial estimate.
+            if (
+                args.mesh_interval > 0
+                and len(previous) >= 2
+                and now - last_mesh_request >= args.mesh_interval
+            ):
+                last_mesh_request = now
+                if write_line(link, "M\n"):
+                    print("[MESH] trigger -> hub 'M'")
+
+            if gateway_token and hub_id and now - last_heartbeat >= heartbeat_secs:
+                send_heartbeat(now)
+
             if now - last_poll >= 1.0:
                 last_poll = now
                 status, state = request_json(f"{base}/api/heap/state", token)
                 if status != 200:
-                    if status is not None:
-                        print(f"[ERR] state -> {status} {state.get('error', '')}")
+                    if status is None:
+                        print(f"[ERR] state -> {state.get('error')}")
+                    else:
+                        print(f"[ERR] state -> {status} {state.get('error', '')}".rstrip())
                 else:
                     # The dashboard's own fix is the best `previous` a round
                     # can get; no fix yet means the next solve is cold.
@@ -289,18 +484,38 @@ def main() -> None:
                     color = (state.get("totem") or {}).get("color")
                     command = TOTEM_TO_COMMAND.get(color or "")
                     if command and color != last_color:
-                        link.write((command + "\n").encode())
-                        link.flush()
-                        last_color = color
-                        print(f"[RX] totem {color} -> hub '{command}'")
+                        if write_line(link, command + "\n"):
+                            last_color = color
+                            print(f"[RX] totem {color} -> hub '{command}'")
 
                     ping = state.get("pendingPing") or {}
                     requested = ping.get("requestedAtMs")
-                    if ping.get("nodeId") and requested and requested != last_ping_ms:
-                        link.write((f"PING:{ping['nodeId']}\n").encode())
-                        link.flush()
-                        last_ping_ms = requested
-                        print(f"[RX] find-me -> hub 'PING:{ping['nodeId']}'")
+                    ping_id = ping.get("nodeId")
+                    if ping_id and requested:
+                        if (ping_id, requested) != last_ping:
+                            if write_line(link, f"PING:{ping_id}\n"):
+                                last_ping = (ping_id, requested)
+                                print(f"[RX] find-me -> hub 'PING:{ping_id}'")
+                    elif last_ping:
+                        if write_line(link, "STOP\n"):
+                            last_ping = None
+                            print("[RX] find-me expired -> hub 'STOP'")
+
+                    # A recalibration is one-shot: the monotonic seq is the
+                    # only thing that lets the bridge tell a new click from the
+                    # command it already forwarded a second ago.
+                    recal = state.get("pendingRecal") or {}
+                    recal_target = recal.get("target")
+                    recal_seq = recal.get("seq")
+                    if (
+                        recal_target
+                        and recal_seq is not None
+                        and recal_seq != last_recal_seq
+                    ):
+                        command = f"RECAL:{recal_target}"
+                        if write_line(link, command + "\n"):
+                            last_recal_seq = recal_seq
+                            print(f"[RX] Website -> Hub: {command}")
 
             # `--once` drains the serial buffer and exits on the first read that
             # times out, so a wiring check forwards every queued line.
@@ -309,10 +524,11 @@ def main() -> None:
                 break
     except KeyboardInterrupt:
         print("\n[STOP] bridge closed")
-    except serial.SerialException as error:
-        print(f"[ERR] serial link lost: {error}. Restart the bridge.")
     finally:
-        link.close()
+        try:
+            link.close()
+        except Exception:  # noqa: BLE001 - closing a dead handle
+            pass
         if mesh_queue:
             print(f"[WARN] {len(mesh_queue)} unsent mesh round(s)")
 

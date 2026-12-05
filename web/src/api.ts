@@ -495,6 +495,22 @@ export async function pingLiveNode(nodeId: string): Promise<LivePingResult> {
   return parse<LivePingResult>(response);
 }
 
+export interface LiveRecalResult {
+  ok: boolean;
+  target: string;
+  recalSeq: number;
+}
+
+/** Queue a one-shot recalibration; the serial bridge writes it exactly once. */
+export async function recalibrateLiveSpheres(target = "ALL"): Promise<LiveRecalResult> {
+  const response = await fetch(apiUrl("/api/live/recalibrate"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ target }),
+  });
+  return parse<LiveRecalResult>(response);
+}
+
 export interface HealthStatus {
   status: string;
   service: string;

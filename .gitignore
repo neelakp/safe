@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+tools/.bridge-token
 firmware/safeheap_ball/config.h
 
 # Build output and dependencies
@@ -41,3 +42,6 @@ build_deck.py
 SafeHeap_Complete_Master_Handover_Document.txt
 SafeHeap_Project_Blueprint_and_Pitch_Guide.txt
 SafeHeap_Software_Playbook.md
+
+# Arduino CLI build output left inside a sketch folder
+firmware/*/build/

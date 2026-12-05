@@ -18,6 +18,8 @@ use crate::mesh;
 pub const STALE_AFTER_MS: i64 = 10_000;
 /// How long a queued find-me ping stays readable by the bridge.
 pub const PING_TTL_MS: i64 = 8_000;
+/// A queued recalibration stays readable long enough for one bridge poll.
+pub const RECAL_TTL_MS: i64 = 60_000;
 const NODE_ID_MAX_LEN: usize = 64;
 /// At one packet every two seconds this is about two minutes of history.
 const HISTORY_LIMIT: usize = 60;
@@ -271,6 +273,17 @@ pub struct PendingPing {
     pub requested_at_ms: i64,
 }
 
+/// A one-shot recalibration command. `seq` is monotonic, so the bridge can
+/// ignore a command it has already written instead of re-sending it every
+/// second. Reading the state does not clear it, which keeps the browser and
+/// the bridge from racing for the same command.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRecal {
+    pub target: String,
+    pub seq: u64,
+}
+
 /// The live yard as the browser and the USB bridge read it.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,6 +292,8 @@ pub struct LiveYardView {
     pub bonds: Vec<LiveBondView>,
     pub totem: LiveTotem,
     pub pending_ping: Option<PendingPing>,
+    /// Pending one-shot recalibration for the USB bridge, if any.
+    pub pending_recal: Option<PendingRecal>,
     pub stale_after_ms: i64,
     pub last_packet_ms: Option<i64>,
     /// RMS residual of the last mesh round, or `None` before the first one.
@@ -295,6 +310,8 @@ pub struct LiveYardView {
 pub struct LiveYard {
     nodes: BTreeMap<String, LiveNode>,
     pending_ping: Option<PendingPing>,
+    pending_recal: Option<(PendingRecal, i64)>,
+    recal_seq: u64,
     next_bearing_slot: u32,
     last_mesh_error_m: Option<f64>,
     last_mesh_pockets: Vec<mesh::WetPocket>,
@@ -351,6 +368,18 @@ impl LiveYard {
         };
         self.pending_ping = Some(ping.clone());
         ping
+    }
+
+    /// Queue a one-shot recalibration. The sequence lets the bridge send each
+    /// click exactly once even though it polls the state every second.
+    pub fn request_recal(&mut self, target: &str, at_ms: i64) -> PendingRecal {
+        self.recal_seq = self.recal_seq.saturating_add(1);
+        let recal = PendingRecal {
+            target: target.trim().to_string(),
+            seq: self.recal_seq,
+        };
+        self.pending_recal = Some((recal.clone(), at_ms));
+        recal
     }
 
     pub fn view(&self, now_ms: i64) -> LiveYardView {
@@ -414,6 +443,11 @@ impl LiveYard {
             let age = now_ms - ping.requested_at_ms;
             (0..=PING_TTL_MS).contains(&age)
         });
+        let pending_recal = self
+            .pending_recal
+            .as_ref()
+            .filter(|(_, queued_at)| (0..=RECAL_TTL_MS).contains(&(now_ms - queued_at)))
+            .map(|(recal, _)| recal.clone());
 
         LiveYardView {
             totem: LiveTotem {
@@ -424,6 +458,7 @@ impl LiveYard {
             nodes,
             bonds,
             pending_ping,
+            pending_recal,
             stale_after_ms: STALE_AFTER_MS,
             last_packet_ms: self.nodes.values().map(|node| node.received_at_ms).max(),
             localization_error_m: self.last_mesh_error_m,
@@ -622,6 +657,31 @@ mod tests {
         assert!(
             yard.view(5_000 + PING_TTL_MS + 1).pending_ping.is_none(),
             "the bridge must not replay an old find-me command forever"
+        );
+    }
+
+    #[test]
+    fn a_recalibration_is_one_shot_and_expires() {
+        let mut yard = LiveYard::default();
+        let first = yard.request_recal("ALL", 10_000);
+        assert_eq!(first.target, "ALL");
+        assert_eq!(
+            yard.view(10_500).pending_recal.map(|recal| recal.seq),
+            Some(first.seq)
+        );
+
+        let second = yard.request_recal("SH-02", 11_000);
+        assert!(
+            second.seq > first.seq,
+            "each click gets a new sequence, so the bridge can tell them apart"
+        );
+        assert_eq!(
+            yard.view(11_500).pending_recal.map(|recal| recal.target),
+            Some("SH-02".to_string())
+        );
+        assert!(
+            yard.view(11_000 + RECAL_TTL_MS + 1).pending_recal.is_none(),
+            "a bridge that was unplugged must not replay an old recalibration"
         );
     }
 

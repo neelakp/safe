@@ -192,11 +192,17 @@ Response `202`:
 - `bonds[]` — neighbouring spheres, their worst `rssi_drop_db`, and a tone:
   `ok`, `watch` above 10 dB, `alert` at 14 dB or more.
 - `pendingPing` — `{nodeId, requestedAtMs}` for up to 8 s after the page asks.
+- `pendingRecal` — `{target, seq}` for up to 60 s after the page asks, until
+  the bridge writes that sequence once.
 
 A sphere is stale after 10 s without a packet and the yard draws it with a
 grey dashed ring. Distance is a log-distance estimate (`-40 dBm` at 1 m,
 exponent 2.6, clamped to 0.4–4.5 m): it places a sphere on the floor, it is not
 a surveyed coordinate and never feeds the moisture or risk decision.
+
+When the bridge posts a `/api/mesh-round`, the server replaces that estimate
+with the anchor-free radio fix (`posSource: "mesh"`) and returns each node's
+real `neighbors`. See `docs/custom-mesh-port.md` for that path.
 
 ### Commands back to the hub
 
@@ -209,8 +215,42 @@ Content-Type: application/json
 
 The bridge polls `/api/heap/state` once a second and writes `PING:SH-01` to the
 serial port once per `requestedAtMs`; it also writes `G`, `Y` or `R` whenever
-the totem colour changes. A token-protected deployment requires the same
-`x-safeheap-token` for both the telemetry and the ping.
+the totem colour changes.
+
+Telemetry and `/api/mesh-round` always require `x-safeheap-token` when
+`SAFEHEAP_INGEST_TOKEN` is set. `/api/heap/ping` accepts either that token, or —
+when `SAFEHEAP_ENABLE_DEMO_MUTATIONS=true` — an unauthenticated request from the
+public live page, which has no token in the browser. Turn the demo flag off
+after the demo; the ping is only a find-me blink, not a telemetry write.
+
+### One-shot recalibration
+
+```http
+POST /api/live/recalibrate
+Content-Type: application/json
+
+{"target": "ALL"}
+```
+
+`target` is `ALL` (the default) or a sphere id such as `SH-01`. The server
+answers `202` with `{ok, target, recalSeq}` and publishes the queued command as
+`pendingRecal: {target, seq}` on `/api/heap/state`. Unlike the totem colour,
+this is one shot: `seq` increases on every click and the bridge writes
+`RECAL:ALL` only when it sees a sequence it has not written yet, so polling the
+state once a second cannot put the spheres into a calibration loop. The command
+expires after 60 s. The route follows the same rule as the ping — the ingest
+token, or an unauthenticated request while demo mutations are enabled.
+
+The hub sketch recognises `RECAL:<target>` (including `RECAL:ALL`) and
+broadcasts one `CommandPacket` with that `targetId` and `cropMode = 1`. A
+matching sphere runs `calibrateDryPads()` from its loop, so the next reading is
+measured against the air around it at that moment; SH-02 also drops its RSSI
+baseline and re-locks it over five packets. The 10-byte packet layout is
+unchanged — `cropMode` was unused and now carries the command code (0 = none,
+1 = recalibrate), so every MAGIC and mesh type number stays as it was.
+
+Recalibrate with the spheres in dry air and nobody touching the pads: whatever
+those pads read during the ~0.4 s capture becomes the new zero.
 
 ```bash
 pip install pyserial

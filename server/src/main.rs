@@ -7807,6 +7807,20 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "a command to hardware must need the same token as telemetry"
         );
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/live/recalibrate",
+            HeaderMap::new(),
+            json!({ "target": "ALL" }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "recalibration drives the spheres, so it needs the bridge token too"
+        );
     }
 
     /// The public live page has no token. With demo mutations on it may queue a
@@ -7835,6 +7849,20 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let response = customer_json_request(
+            &app,
+            Method::POST,
+            "/api/live/recalibrate",
+            HeaderMap::new(),
+            json!({ "target": "ALL" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = public_get(&app, "/api/heap/state").await;
+        let state = response_json(response).await;
+        assert_eq!(state["pendingRecal"]["target"], "ALL");
+        assert_eq!(state["pendingRecal"]["seq"], json!(1));
     }
 }
 
@@ -8072,6 +8100,13 @@ struct LivePingRequest {
     node_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveRecalRequest {
+    #[serde(default)]
+    target: Option<String>,
+}
+
 /// Queue a find-me ping for the bridge to write to the hub's serial port. It
 /// is readable for a few seconds and then expires.
 async fn live_ping(
@@ -8105,6 +8140,45 @@ async fn live_ping(
     ))
 }
 
+/// Queue a one-shot recalibration for the bridge to write to the hub. The
+/// bridge polls the state every second, so the monotonic `recalSeq` is what
+/// prevents the same click from being re-sent forever.
+async fn live_recalibrate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LiveRecalRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    // Same rule as the find-me ping: the public live page has no token, so a
+    // demo deployment may queue this command. Telemetry still needs the token.
+    if !(state.demo_mutations_enabled || state.ingest_authorized(&headers)) {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "invalid sensor gateway token",
+        ));
+    }
+    let requested = body.target.unwrap_or_else(|| "ALL".to_string());
+    let target = if requested.trim().eq_ignore_ascii_case("ALL") {
+        "ALL".to_string()
+    } else {
+        requested.trim().to_string()
+    };
+    if target != "ALL" && !live::valid_node_id(&target) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "target must be ALL or a valid sphere id",
+        ));
+    }
+    let recal = state.live()?.request_recal(&target, heap::now_ms());
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "target": recal.target,
+            "recalSeq": recal.seq,
+        })),
+    ))
+}
+
 fn api_router(state: AppState) -> Router {
     let mut api = Router::new()
         .route("/health", get(health))
@@ -8130,6 +8204,7 @@ fn api_router(state: AppState) -> Router {
         // The USB bridge polls this for the physical totem and a pending ping.
         .route("/heap/state", get(live_yard))
         .route("/heap/ping", post(live_ping))
+        .route("/live/recalibrate", post(live_recalibrate))
         .route("/gateway/heartbeat", post(gateway_heartbeat))
         .route(
             "/customer/gateways",

@@ -380,12 +380,19 @@ export interface PendingPing {
   requestedAtMs: number;
 }
 
+/** A one-shot recalibration the bridge has not written to the hub yet. */
+export interface PendingRecal {
+  target: string;
+  seq: number;
+}
+
 /** `/api/heap/live` and `/api/heap/state` share this response. */
 export interface LiveYard {
   nodes: LiveNode[];
   bonds: LiveBond[];
   totem: LiveTotem;
   pendingPing: PendingPing | null;
+  pendingRecal?: PendingRecal | null;
   staleAfterMs: number;
   lastPacketMs: number | null;
   /** RMS residual of the last anchor-free mesh round. */

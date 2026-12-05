@@ -7,6 +7,9 @@ interface Props {
   mode: Mode;
   onPing: (nodeId: string) => void;
   busy: boolean;
+  onRecalibrate: () => void;
+  recalBusy: boolean;
+  recalNotice: string;
 }
 
 function ageLabel(ms: number): string {
@@ -45,10 +48,26 @@ function reading(value: number | null, suffix: string, digits = 1): string {
  * The live half of the yard: what the hub forwarded, the distance its radio
  * implies, and the one command the page can send back to the hardware.
  */
-export default function LiveHardwarePanel({ live, history, mode, onPing, busy }: Props) {
-  if (!live || live.nodes.length === 0) return null;
-  const stale = live.nodes.filter((node) => node.stale).length;
-  const lastSeen = live.lastPacketMs == null ? "no packet yet" : ageLabel(live.serverNowMs - live.lastPacketMs);
+export default function LiveHardwarePanel({
+  live,
+  history,
+  mode,
+  onPing,
+  busy,
+  onRecalibrate,
+  recalBusy,
+  recalNotice,
+}: Props) {
+  const nodes = live?.nodes ?? [];
+  const stale = nodes.filter((node) => node.stale).length;
+  // No packet at all, or no fresh packet from any sphere, means the hub is
+  // offline. The button stays visible so the command is findable, but it is
+  // disabled: there is nothing on the other end to recalibrate.
+  const offline = nodes.length === 0 || stale === nodes.length;
+  const lastSeen =
+    live?.lastPacketMs == null
+      ? "no packet yet"
+      : ageLabel(live.serverNowMs - live.lastPacketMs);
 
   return (
     <section className="panel live-panel" aria-label="Live hub hardware">
@@ -56,20 +75,46 @@ export default function LiveHardwarePanel({ live, history, mode, onPing, busy }:
         <div>
           <h2>Live hardware</h2>
           <p>
-            {live.nodes.length} sphere{live.nodes.length === 1 ? "" : "s"} from the hub · last packet {lastSeen}
-            {live.localizationErrorM == null
+            {nodes.length === 0
+              ? "No hub packets yet"
+              : `${nodes.length} sphere${nodes.length === 1 ? "" : "s"} from the hub`}{" "}
+            · last packet {lastSeen}
+            {live?.localizationErrorM == null
               ? ""
               : ` · mesh error ±${live.localizationErrorM.toFixed(2)} m`}
           </p>
         </div>
-        <span className={stale ? "muted" : "online"}>
-          <i className={`status-dot ${stale ? "WATCH" : "GREEN"}`} />
-          {stale ? `${stale} stale` : "Streaming"}
-        </span>
+        <div className="live-head-actions">
+          <span className={offline || stale ? "muted" : "online"}>
+            <i className={`status-dot ${offline || stale ? "WATCH" : "GREEN"}`} />
+            {offline ? "Offline" : stale ? `${stale} stale` : "Streaming"}
+          </span>
+          <button
+            className="btn btn-ghost"
+            onClick={onRecalibrate}
+            disabled={recalBusy || offline}
+            title={offline ? "Hub is offline; nothing to recalibrate" : "Send RECAL:ALL to the hub"}
+          >
+            {recalBusy ? "Sending…" : "Recalibrate"}
+          </button>
+        </div>
       </div>
 
+      {recalNotice && (
+        <p className="fineprint live-notice" role="status">
+          {recalNotice}
+        </p>
+      )}
+
+      {nodes.length === 0 && (
+        <p className="fineprint">
+          Plug the hub in and run <code>tools/hub-bridge.py</code>. The button stays disabled until a
+          sphere reports, because an offline hub has nothing to recalibrate.
+        </p>
+      )}
+
       <div className="live-list">
-        {live.nodes.map((node) => {
+        {nodes.map((node) => {
           const series = history?.series.find((item) => item.nodeId === node.nodeId) ?? null;
           return (
           <article key={node.nodeId} className={`live-node ${node.stale ? "stale" : riskClass(node.latest.riskLevel)}`}>
@@ -135,7 +180,7 @@ export default function LiveHardwarePanel({ live, history, mode, onPing, busy }:
         })}
       </div>
 
-      {live.bonds.length > 0 && (
+      {live && live.bonds.length > 0 && (
         <div className="live-bonds">
           {live.bonds.map((bond) => (
             <span key={`${bond.from}-${bond.to}`} className={`live-bond ${bond.tone}`}>
@@ -148,7 +193,7 @@ export default function LiveHardwarePanel({ live, history, mode, onPing, busy }:
 
       <p className="fineprint">
         Mesh fixes are relative to the hub, not a survey; a low-confidence fix is a soft halo, not a crisp dot. A sphere silent for{" "}
-        {Math.round(live.staleAfterMs / 1000)} s is drawn as a grey ring and stops driving the totem.
+        {Math.round((live?.staleAfterMs ?? 10_000) / 1000)} s is drawn as a grey ring and stops driving the totem.
       </p>
     </section>
   );
